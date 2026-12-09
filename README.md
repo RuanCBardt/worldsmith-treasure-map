@@ -22,10 +22,10 @@ Passe `-LarpRoot` se o CNF Larp estiver em outro diretório. O backup da DLL e d
 ## Progresso e marcadores
 
 - **Cartas colecionáveis** tem 482 locais para 480 cartas e um controle próprio em **Mostrar cartas no mapa**.
-- As 11 revistas e RX-Men somem quando o jogo registra a inspeção. Todas as cópias da mesma edição compartilham o progresso.
+- Os 12 livros, as 11 revistas e RX-Men somem quando o jogo registra a inspeção. Todas as cópias da mesma edição compartilham o progresso.
 - WAiNK, descobertas subaquáticas, arte do Ahol e 23 pontos de relógios usam os registros do save.
 - O trainer associa novos flamingos quebrados quando consegue identificar um único local compatível perto do jogador. A associação do flamingo #27 já vem no catálogo.
-- Os demais livros, quadrinhos, trocas de livros, garrafas e pontos sem uma associação confirmada continuam marcados.
+- Os demais quadrinhos, trocas de livros, garrafas e pontos sem uma associação confirmada continuam marcados.
 
 ## English
 
