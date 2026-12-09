@@ -168,7 +168,7 @@ fn run(via_vicehook: bool) {
         }
     };
     log!("game build {} at {:#x}; F8 = menu, F6 = act on its prompt (dev: F5 = player snapshot, F11 = spawn the selected prop, Ctrl+F11 = remove the last spawn, F12 / Shift+F12 = next / previous prop)", g.build.name, g.base);
-    collectibles::load_catalog();
+    collectibles::load_catalog(&g);
     gamethread::install(&g);
     scriptthread::install(&g, via_vicehook);
     menu::install();

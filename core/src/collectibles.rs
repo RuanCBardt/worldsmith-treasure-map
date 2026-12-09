@@ -1,6 +1,7 @@
 // worldsmith by worldsmithh and the worldsmith contributors (GPL-3.0-or-later). See NOTICE.md.
 
 use crate::locate::Game;
+use crate::mem::{ptr_ok, read, read_bytes};
 use crate::scriptthread::{
     GET_ENTITY_COORDS, GET_ID_OF_THIS_THREAD, GET_WAYPOINT_COORDS, IS_WAYPOINT_ACTIVE,
     PLAYER_PED_ID, native, to_v3, v3,
@@ -8,7 +9,7 @@ use crate::scriptthread::{
 use crate::shape::Act;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,6 +31,7 @@ const LAYER: u64 = 4 << 32;
 const SHOW_LAYER: u64 = 5 << 32;
 const LAYER_COMPLETE: u64 = 6;
 const FLAMINGOS: usize = 5;
+const LITERATURE: usize = 1;
 const FLAMINGO_LINKS: &str = "flamingo-progress-locations.tsv";
 
 const EXTRA_KEYS: [&str; 12] = [
@@ -74,6 +76,7 @@ const COLLECTABLE_GET_TIME_FOUND: u64 = 0x6D7D_3C8D_8C39_5577;
 const IS_THREAD_ACTIVE: u64 = 0x2705_9BE8_B916_51C9;
 // The Xbox Series 1.0.2.1 map app sets this byte on open and clears it on close.
 const MAP_VISIT_TRACKING: u64 = 0x098F_8088;
+const COLLECTIBLE_MANAGER: u64 = 0x09DC_62B8;
 const GAME_LANGUAGES: [&str; 13] = [
     "en", "fr", "de", "it", "es", "pt-BR", "pl", "ru", "ko", "zh-TW", "ja", "es-MX", "zh-CN",
 ];
@@ -112,6 +115,7 @@ struct Catalog {
     ids: Vec<u32>,
     extra: [Vec<usize>; EXTRA_KEYS.len()],
     progress_ids: Vec<u32>,
+    literature_ids: HashSet<u32>,
 }
 
 #[derive(Default)]
@@ -130,6 +134,7 @@ struct Progress {
     cursor: usize,
     resume_at: Option<Instant>,
     flamingos: HashMap<usize, u32>,
+    literature: Option<LiteratureParts>,
 }
 
 struct Destination {
@@ -138,6 +143,7 @@ struct Destination {
 }
 
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
+static COLLECTIBLE_MANAGER_SLOT: AtomicU64 = AtomicU64::new(0);
 static ENABLED_LAYERS: AtomicU32 = AtomicU32::new(0);
 static GAME_LANGUAGE: OnceLock<&str> = OnceLock::new();
 static PINS: std::sync::LazyLock<Mutex<MapPins>> =
@@ -270,10 +276,13 @@ impl Catalog {
         }
         for spot in rows {
             self.extra[spot.layer - 1].push(self.spots.len());
-            if let Some(id) = spot.progress_id
-                && !self.progress_ids.contains(&id)
-            {
-                self.progress_ids.push(id);
+            if let Some(id) = spot.progress_id {
+                if spot.layer == LITERATURE {
+                    self.literature_ids.insert(id);
+                }
+                if !self.progress_ids.contains(&id) {
+                    self.progress_ids.push(id);
+                }
             }
             self.spots.push(spot);
         }
@@ -318,7 +327,10 @@ fn catalog() -> &'static Catalog {
     })
 }
 
-pub(crate) fn load_catalog() {
+pub(crate) fn load_catalog(g: &Game) {
+    if g.build.name == "1.0.2.1" {
+        COLLECTIBLE_MANAGER_SLOT.store(g.base + COLLECTIBLE_MANAGER, Ordering::Relaxed);
+    }
     let _ = catalog();
 }
 
@@ -736,11 +748,11 @@ impl Progress {
         &mut self,
         ids: &[u32],
         now: Instant,
-        mut lookup: impl FnMut(u32) -> Option<bool>,
+        mut lookup: impl FnMut(&Self, u32) -> Option<bool>,
     ) -> bool {
         let end = (self.cursor + CHECKS_PER_TICK).min(ids.len());
         for &id in &ids[self.cursor..end] {
-            match lookup(id) {
+            match lookup(self, id) {
                 Some(true) => {
                     self.scanned.insert(id);
                 }
@@ -765,6 +777,66 @@ impl Progress {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CollectibleTable {
+    buckets: u64,
+    bucket_count: u32,
+    entry_count: u32,
+}
+
+struct LiteratureParts {
+    table: CollectibleTable,
+    keys: HashMap<u32, Vec<u32>>,
+}
+
+impl CollectibleTable {
+    fn current() -> Option<Self> {
+        let slot = COLLECTIBLE_MANAGER_SLOT.load(Ordering::Relaxed);
+        if slot == 0 {
+            return None;
+        }
+        let manager = read::<u64>(slot).filter(|&p| ptr_ok(p))?;
+        let [buckets, size, entries] = read::<[u64; 3]>(manager + 0x48)?;
+        let (bucket_count, entry_count) = (size as u32, entries as u32);
+        (ptr_ok(buckets)
+            && (1..=16_384).contains(&bucket_count)
+            && (1..=16_384).contains(&entry_count))
+            .then_some(Self { buckets, bucket_count, entry_count })
+    }
+
+    fn literature_parts(self, titles: &HashSet<u32>) -> Option<LiteratureParts> {
+        // The catalog uses title IDs. An inspectable magazine can store its progress
+        // under separate keys whose records all point to the same title definition.
+        let buckets = read_bytes(self.buckets, self.bucket_count as usize * 8)?;
+        let mut keys = HashMap::<u32, Vec<u32>>::new();
+        let mut remaining = self.entry_count;
+        for bucket in buckets.chunks_exact(8) {
+            let mut node = u64::from_le_bytes(bucket.try_into().ok()?);
+            while node != 0 {
+                if !ptr_ok(node) {
+                    return None;
+                }
+                remaining = remaining.checked_sub(1)?;
+                let [key, record, next] = read::<[u64; 3]>(node)?;
+                node = next;
+                if !ptr_ok(record) {
+                    continue;
+                }
+                let definition = read::<u64>(record + 8)?;
+                if !ptr_ok(definition) {
+                    continue;
+                }
+                let title = read::<u32>(definition + 8)?;
+                let key = key as u32;
+                if key != title && titles.contains(&title) {
+                    keys.entry(title).or_default().push(key);
+                }
+            }
+        }
+        (remaining == 0).then_some(LiteratureParts { table: self, keys })
+    }
+}
+
 fn refresh_progress() {
     let Ok(mut progress) = PROGRESS.try_lock() else {
         return;
@@ -778,21 +850,35 @@ fn refresh_progress() {
     let Some(&sample) = c.ids.first() else { return };
     // The game can run scripts before its collectible data has loaded. Retain
     // the last complete snapshot whenever there is no usable collectible data.
-    if progress.cursor == 0
-        && !native(COLLECTABLE_GET_CATEGORY, &[sample.into()])
+    if progress.cursor == 0 {
+        if !native(COLLECTABLE_GET_CATEGORY, &[sample.into()])
             .is_some_and(|r| !matches!(r[0] as u32, 0 | u32::MAX))
-    {
-        progress.reset_scan(now);
-        return;
+        {
+            progress.reset_scan(now);
+            return;
+        }
+        if !c.literature_ids.is_empty() {
+            let table = CollectibleTable::current();
+            if progress.literature.as_ref().map(|parts| parts.table) != table {
+                progress.literature = table.and_then(|t| t.literature_parts(&c.literature_ids));
+            }
+        }
     }
     let before = (progress.revision != 0 && progress.cursor + CHECKS_PER_TICK >= ids.len())
         .then(|| progress.found.clone());
-    if progress.scan_batch(ids, now, |id| {
+    if progress.scan_batch(ids, now, |progress, id| {
         let found = native(COLLECTABLE_GET_NUM_FOUND, &[id.into()])?[0] as i32 > 0;
         if found || c.ids.contains(&id) {
             return Some(found);
         }
-        Some(native(COLLECTABLE_GET_TIME_FOUND, &[id.into()]).is_some_and(|r| r[0] as i64 > 0))
+        let timed = native(COLLECTABLE_GET_TIME_FOUND, &[id.into()]).is_some_and(|r| r[0] as i64 > 0);
+        let part_found = || {
+            progress.literature.as_ref().and_then(|parts| parts.keys.get(&id))
+                .is_some_and(|keys| keys.iter().any(|&key| {
+                    native(COLLECTABLE_GET_NUM_FOUND, &[key.into()]).is_some_and(|r| r[0] as i32 > 0)
+                }))
+        };
+        Some(timed || part_found())
     }) {
         if let Some(before) = before {
             learn_flamingo(c, &mut progress, &before);
@@ -1075,9 +1161,9 @@ mod tests {
             ..Progress::default()
         };
         let now = Instant::now();
-        assert!(!progress.scan_batch(&[1, 2], now, |id| (id == 1).then_some(false)));
+        assert!(!progress.scan_batch(&[1, 2], now, |_, id| (id == 1).then_some(false)));
         assert_eq!(progress.found, HashSet::from([1]));
-        assert!(progress.scan_batch(&[1, 2], now, |id| Some(id == 2)));
+        assert!(progress.scan_batch(&[1, 2], now, |_, id| Some(id == 2)));
         assert_eq!(progress.found, HashSet::from([2]));
     }
 
@@ -1131,6 +1217,7 @@ mod tests {
             "literature\tother\tComic\tQuadrinho\t7\t8\t9\t90abcdef\n",
         )).unwrap();
         assert_eq!(catalog.progress_ids, [0x1234_5678, 0x90ab_cdef]);
+        assert_eq!(catalog.literature_ids, HashSet::from([0x1234_5678, 0x90ab_cdef]));
         let progress = Progress { found: HashSet::from([0x1234_5678]), ..Progress::default() };
         let mut pins = MapPins { handles: HashMap::from([(0, 10), (1, 11), (2, 12)]), ..MapPins::default() };
         pins.plan(&catalog.spots, &progress, 1 << 1);
