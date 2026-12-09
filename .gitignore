@@ -1,0 +1,7 @@
+/dist/
+/target/
+/treasure-map-data/collectible-cards.tsv
+/treasure-map-data/collectible-cards-locales.tsv
+/treasure-map-data/collectibles-literature.tsv
+/treasure-map-data/collectibles-waink.tsv
+
